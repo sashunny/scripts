@@ -3,7 +3,8 @@ Test the harness pipeline on video(s): YOLO detector (person + truck) -> crop ea
 truck (+10% padding) -> harness classifier. Shows it live in a resizable window and saves the
 annotated video plus a CSV of every classification.
 
-Every person on a truck is labelled either harness (green) or no_harness (red). Each person
+Every person on a truck is labelled either harness (green) or no_harness (red); trucks are
+drawn in blue and other detected people in grey. Each person
 is tracked across frames and the label is the average of their last few classifier results,
 so one bad frame doesn't flip it (--smooth 1 shows the raw result of every frame). If the
 classifier also has an 'unsure' class, it is ignored.
@@ -21,6 +22,10 @@ Usage (laptop, CPU)
   --detector     PPE model (needs 'person' and 'truck' classes)
   --classifier   classifier .pt or .onnx; its *_meta.json must sit next to it
   --conf 0.8     call a person no_harness only if P(no_harness) >= 0.8 (default 0.5)
+  --person-conf / --truck-conf   detection confidence for people / trucks (default 0.4 each)
+  Boxes: truck = blue; person on a truck = green "harness" / red "no_harness";
+  any other detected person (not on a truck, or too small) = grey "person".
+  --hide-trucks  don't draw truck boxes
   --all-persons  classify everyone, not only people on trucks
 
 Keys:  q / Esc = stop   space = pause.  The window can be resized with the mouse.
@@ -40,7 +45,7 @@ import torch
 
 VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".wmv"}
 WINDOW = "Harness test  (q = quit, space = pause)"
-GREEN, RED, GREY = (0, 200, 0), (0, 0, 255), (160, 160, 160)
+GREEN, RED, GREY, BLUE = (0, 200, 0), (0, 0, 255), (110, 110, 110), (255, 120, 0)
 
 
 # ---------------------------------------------------------------- classifier
@@ -126,24 +131,28 @@ def feet_on_truck(box, trucks):
     return any(tx1 <= fx <= tx2 and ty1 <= fy <= ty2 for tx1, ty1, tx2, ty2 in trucks)
 
 
-def label_box(frame, box, text, color, th):
+def label_box(frame, box, text, color, th, min_y=0):
     x1, y1, x2, y2 = map(int, box)
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, th + 1)
     if not text:
         return
     fs = 0.5 * th
     (tw, tht), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, fs, th)
-    y = max(y1, tht + 6)
+    y = max(y1, min_y + tht + 6)                         # never hidden under the info bar
     cv2.rectangle(frame, (x1, y - tht - 6), (x1 + tw + 4, y), color, -1)
     cv2.putText(frame, text, (x1 + 2, y - 4), cv2.FONT_HERSHEY_SIMPLEX, fs, (255, 255, 255), th,
                 cv2.LINE_AA)
 
 
-def info_bar(frame, text, th):
+def bar_size(frame, text, th):
     s = 0.65 * th
     (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, s, th)
     s *= min(1.0, (frame.shape[1] - 40) / tw)
-    bar = int(40 * s) + 8
+    return s, int(40 * s) + 8
+
+
+def info_bar(frame, text, th):
+    s, bar = bar_size(frame, text, th)
     cv2.rectangle(frame, (0, 0), (frame.shape[1], bar), (0, 0, 0), -1)
     cv2.putText(frame, text, (10, bar - 10), cv2.FONT_HERSHEY_SIMPLEX, s, (255, 255, 255), th,
                 cv2.LINE_AA)
@@ -191,23 +200,26 @@ def run_video(det, ids, clf, path, args, show, log):
             t_sec = idx / fps
             if idx % step == 0:
                 t0 = time.perf_counter()
-                kw = dict(conf=args.det_conf, imgsz=args.imgsz, device="cpu",
-                          classes=list(ids.values()), verbose=False)
+                kw = dict(conf=min(args.person_conf, args.truck_conf), imgsz=args.imgsz,
+                          device="cpu", classes=list(ids.values()), verbose=False)
                 r = (det.track(frame, persist=True, tracker="bytetrack.yaml", **kw)
                      if args.track else det.predict(frame, **kw))[0]
                 boxes = r.boxes
                 tids = boxes.id.int().tolist() if (args.track and boxes.id is not None) \
                     else [None] * len(boxes)
-                trucks = [b for b, c in zip(boxes.xyxy.tolist(), boxes.cls.tolist())
-                          if int(c) == ids.get("truck")]
-                people = [(b, t) for b, c, t in zip(boxes.xyxy.tolist(), boxes.cls.tolist(), tids)
-                          if int(c) == ids["person"]]
-                todo, crops, drawn = [], [], []
+                confs = boxes.conf.tolist()
+                trucks = [b for b, c, s in zip(boxes.xyxy.tolist(), boxes.cls.tolist(), confs)
+                          if int(c) == ids.get("truck") and s >= args.truck_conf]
+                people = [(b, t) for b, c, t, s in zip(boxes.xyxy.tolist(), boxes.cls.tolist(),
+                                                       tids, confs)
+                          if int(c) == ids["person"] and s >= args.person_conf]
+                todo, crops = [], []
+                drawn = [] if args.hide_trucks else [(b, "truck", BLUE) for b in trucks]
                 for b, t in people:
                     x1, y1, x2, y2 = b
                     on = args.all_persons or "truck" not in ids or feet_on_truck(b, trucks)
                     if not on or (y2 - y1) < args.min_height:
-                        drawn.append((b, "", GREY))
+                        drawn.append((b, "person", GREY))       # detected, not classified
                         continue
                     px, py = (x2 - x1) * args.pad, (y2 - y1) * args.pad
                     cx1, cy1 = max(0, int(x1 - px)), max(0, int(y1 - py))
@@ -230,13 +242,14 @@ def run_video(det, ids, clf, path, args, show, log):
                     log.writerow([path.name, idx, f"{t_sec:.2f}", t, *map(int, b),
                                   f"{p[hi]:.3f}", f"{p[ni]:.3f}", cls, f"{conf:.3f}"])
                 infer_ms = 1000 * (time.perf_counter() - t0)
-            for b, text, color in drawn:
-                label_box(frame, b, text, color, th)
             pct = f"{100 * idx / n:3.0f}%  " if n else ""
-            n_h = sum(1 for d in drawn if d[2] == GREEN)
-            n_n = sum(1 for d in drawn if d[2] == RED)
-            info_bar(frame, f"{pct}harness: {n_h}   no_harness: {n_n}   "
-                            f"{infer_ms:.0f} ms/frame", th)
+            count = lambda c: sum(1 for d in drawn if d[2] == c)
+            info = (f"{pct}harness: {count(GREEN)}  no_harness: {count(RED)}  "
+                    f"other people: {count(GREY)}  trucks: {count(BLUE)}   {infer_ms:.0f} ms/frame")
+            _, bar = bar_size(frame, info, th)
+            for b, text, color in sorted(drawn, key=lambda d: d[2] != BLUE):  # trucks underneath
+                label_box(frame, b, text, color, th, min_y=bar)
+            info_bar(frame, info, th)
             writer.write(frame)
             idx += 1
         if show:
@@ -269,7 +282,11 @@ def main():
     ap.add_argument("--out", default="harness_test_output")
     ap.add_argument("--fps", type=float, default=4, help="pipeline runs per second of video")
     ap.add_argument("--imgsz", type=int, default=960, help="detector image size (as trained)")
-    ap.add_argument("--det-conf", type=float, default=0.4)
+    ap.add_argument("--person-conf", type=float, default=0.4, help="person detection confidence")
+    ap.add_argument("--truck-conf", type=float, default=0.4, help="truck detection confidence")
+    ap.add_argument("--det-conf", type=float, default=None,
+                    help="(old option) sets both person and truck confidence")
+    ap.add_argument("--hide-trucks", action="store_true", help="don't draw truck boxes")
     ap.add_argument("--pad", type=float, default=0.10, help="crop padding (as in training)")
     ap.add_argument("--min-height", type=int, default=60, help="skip people smaller than this")
     ap.add_argument("--conf", type=float, default=0.5,
@@ -281,6 +298,8 @@ def main():
     ap.add_argument("--no-show", action="store_true")
     ap.add_argument("--threads", type=int, default=None)
     args = ap.parse_args()
+    if args.det_conf is not None:
+        args.person_conf = args.truck_conf = args.det_conf
 
     torch.set_num_threads(args.threads or max(1, (os.cpu_count() or 4) - 2))
     from ultralytics import YOLO
@@ -312,6 +331,7 @@ def main():
             args.track = False
     print(f"Classifier: {clf.name}, classes {clf.classes} @ {clf.size}px, pad {clf.pad}; "
           f"smoothing over {args.smooth} results; no_harness when P >= {args.conf}")
+    print(f"Detection confidence: person >= {args.person_conf}, truck >= {args.truck_conf}")
 
     src = Path(args.video)
     videos = sorted(p for p in src.rglob("*") if p.suffix.lower() in VIDEO_EXTS) \
