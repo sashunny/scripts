@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+Train YOLO26 for bag counting (classes e.g. mnb / dbf).
+
+What it does
+  1. Collects every image + YOLO label under --src (works with a flat
+     images/ + labels/ folder or a Roboflow-style export with train/valid/test).
+  2. Splits train/val BY VIDEO (frames of one video never land on both sides).
+     A class that comes from only one video (e.g. your single night MNB clip)
+     is split by time instead: first part -> train, last part -> val, with a gap.
+  3. Balances the training set: if one class has more instances than the
+     other, the extra frames go to validation (whole videos first, then the
+     tail end of videos).
+  4. Prints class counts per split and how many images are smaller than imgsz.
+  5. Writes data.yaml and trains with colour-preserving augmentation.
+
+Usage
+  python train_yolo26.py --src /data/bag_dataset --out /data/bag_split --dry-run
+  python train_yolo26.py --src /data/bag_dataset --out /data/bag_split --device 0
+"""
+import argparse
+import os
+import random
+import re
+import shutil
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+# ----------------------------------------------------------------- args
+def parse_args():
+    p = argparse.ArgumentParser(description="Split + train YOLO26 bag counter")
+    p.add_argument("--src", required=True, help="annotated dataset root")
+    p.add_argument("--out", required=True, help="where the split dataset is written")
+    p.add_argument("--names", nargs="+", default=None,
+                   help="class names in id order (default: read from data.yaml in --src)")
+    p.add_argument("--val-frac", type=float, default=0.2, help="target val share per class")
+    p.add_argument("--balance-tol", type=float, default=0.10,
+                   help="allowed train imbalance between classes (0.10 = 10%%)")
+    p.add_argument("--gap", type=int, default=10,
+                   help="frames dropped between train/val when one video is split by time")
+    p.add_argument("--group-regex", default=None,
+                   help="regex with one capture group giving the video id from the file name")
+    p.add_argument("--max-empty-frac", type=float, default=0.10,
+                   help="max share of empty (no-bag) frames in train")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
+    p.add_argument("--dry-run", action="store_true", help="only split and print counts")
+    # training
+    p.add_argument("--model", default="yolo26s.pt", help="yolo26n/s/m/l/x .pt")
+    p.add_argument("--epochs", type=int, default=150)
+    p.add_argument("--imgsz", type=int, default=640)
+    p.add_argument("--batch", type=int, default=16, help="-1 = auto batch (single GPU)")
+    p.add_argument("--device", default="0", help="'0', '0,1' or 'cpu'")
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--project", default="runs/bag_counting")
+    p.add_argument("--name", default="yolo26")
+    p.add_argument("--patience", type=int, default=30)
+    return p.parse_args()
+
+
+# ------------------------------------------------------------ collection
+def label_path_for(img: Path) -> Path:
+    parts = list(img.parts)
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == "images":
+            parts[i] = "labels"
+            break
+    return Path(*parts).with_suffix(".txt")
+
+
+def clean_stem(stem: str) -> str:
+    # strip Roboflow suffixes like "_jpg.rf.3f9a..."
+    return re.sub(r"(_(jpe?g|png|bmp|webp))?\.rf\.[0-9a-f]+$", "", stem, flags=re.I)
+
+
+def video_id_and_index(stem: str, regex):
+    stem = clean_stem(stem)
+    if regex:
+        m = regex.search(stem)
+        gid = m.group(1) if m else stem
+    else:
+        gid = re.sub(r"[-_]?(frame)?\d+$", "", stem, flags=re.I) or stem
+    m = re.search(r"(\d+)$", stem)
+    idx = int(m.group(1)) if m else 0
+    return gid, idx
+
+
+def read_label(path: Path):
+    classes = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            vals = line.split()
+            if len(vals) >= 5:
+                classes.append(int(float(vals[0])))
+    return classes
+
+
+def image_size(path: Path):
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return None
+
+
+def collect(src: Path, regex):
+    frames = []
+    for img in sorted(src.rglob("*")):
+        if img.suffix.lower() not in IMG_EXTS or "images" not in img.parts:
+            continue
+        lbl = label_path_for(img)
+        classes = read_label(lbl)
+        gid, idx = video_id_and_index(img.stem, regex)
+        cnt = Counter(classes)
+        frames.append({
+            "img": img, "lbl": lbl, "group": gid, "idx": idx,
+            "counts": cnt,
+            "main": cnt.most_common(1)[0][0] if cnt else None,  # None = empty frame
+        })
+    return frames
+
+
+def load_names(src: Path, cli_names):
+    if cli_names:
+        return cli_names
+    for y in list(src.glob("data.yaml")) + list(src.glob("*.yaml")):
+        try:
+            import yaml
+            d = yaml.safe_load(y.read_text())
+            n = d.get("names")
+            if isinstance(n, dict):
+                return [n[k] for k in sorted(n)]
+            if isinstance(n, list):
+                return n
+        except Exception:
+            pass
+    sys.exit("Could not find class names: pass --names mnb dbf (in label id order)")
+
+
+# ----------------------------------------------------------------- split
+def inst(frames, c):
+    return sum(f["counts"][c] for f in frames)
+
+
+def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
+    by_group = defaultdict(list)
+    for f in frames:
+        by_group[f["group"]].append(f)
+    for g in by_group.values():
+        g.sort(key=lambda f: f["idx"])
+
+    # dominant class of each video
+    def group_main(g):
+        c = Counter()
+        for f in g:
+            c.update(f["counts"])
+        return c.most_common(1)[0][0] if c else None
+
+    groups_of = defaultdict(list)
+    for gid, g in by_group.items():
+        groups_of[group_main(g)].append(gid)
+
+    train, val, notes = [], [], []
+
+    for c, gids in groups_of.items():
+        rng.shuffle(gids)
+        total = sum(inst(by_group[g], c) for g in gids) if c is not None else \
+            sum(len(by_group[g]) for g in gids)
+
+        if len(gids) == 1:
+            # single video: split by time with a gap
+            g = by_group[gids[0]]
+            cut = int(len(g) * (1 - val_frac))
+            train += g[:max(cut - gap, 0)]
+            val += g[cut:]
+            notes.append(f"class {c}: only 1 video ('{gids[0]}') -> split by time, "
+                         f"{min(gap, cut)} frames dropped at the cut. Val score will be optimistic.")
+            continue
+
+        got = 0
+        for gid in gids:
+            g = by_group[gid]
+            amount = inst(g, c) if c is not None else len(g)
+            if got < val_frac * total and len(gids) > 1:
+                val += g
+                got += amount
+            else:
+                train += g
+        if got == 0:
+            notes.append(f"class {c}: no video went to val")
+
+    # cap empty frames in train
+    empty = [f for f in train if f["main"] is None]
+    labelled = len(train) - len(empty)
+    cap = int(max_empty * labelled / max(1 - max_empty, 1e-6))
+    if len(empty) > cap:
+        rng.shuffle(empty)
+        extra = set(id(f) for f in empty[cap:])
+        val += [f for f in train if id(f) in extra]
+        train = [f for f in train if id(f) not in extra]
+
+    # balance train: move surplus of majority class to val
+    moved_frames = 0
+    for _ in range(10000):
+        counts = [inst(train, c) for c in range(n_cls)]
+        present = [x for x in counts if x > 0]
+        if len(present) < 2:
+            break
+        hi = max(range(n_cls), key=lambda c: counts[c])
+        lo_n = min(present)
+        if counts[hi] <= lo_n * (1 + tol):
+            break
+        surplus = counts[hi] - lo_n
+        # 1) whole videos dominated by the majority class, smallest first
+        cand = defaultdict(list)
+        for f in train:
+            cand[f["group"]].append(f)
+        whole = [g for g in cand.values()
+                 if all(f["main"] in (hi, None) for f in g) and inst(g, hi) <= surplus]
+        if whole:
+            g = min(whole, key=lambda g: inst(g, hi))
+            ids = set(id(f) for f in g)
+            val += g
+            train = [f for f in train if id(f) not in ids]
+            continue
+        # 2) tail frames of majority-class videos
+        tails = [max(g, key=lambda f: f["idx"]) for g in cand.values()
+                 if any(f["main"] == hi for f in g)]
+        tails = [f for f in tails if f["main"] == hi]
+        if not tails:
+            break
+        f = rng.choice(tails)
+        train.remove(f)
+        val.append(f)
+        moved_frames += 1
+
+    if moved_frames:
+        notes.append(f"{moved_frames} single frames (video tails) moved train->val to balance; "
+                     f"those videos appear in both splits.")
+    return train, val, notes
+
+
+# --------------------------------------------------------------- report
+def report(train, val, names, imgsz):
+    n = len(names)
+    w = max(len(x) for x in names + ["empty frames"]) + 2
+    print("\n" + "=" * 60)
+    print(f"{'':<{w}}{'train inst':>12}{'val inst':>10}{'train frm':>11}{'val frm':>9}")
+    for c in range(n):
+        print(f"{names[c]:<{w}}{inst(train, c):>12}{inst(val, c):>10}"
+              f"{sum(1 for f in train if f['counts'][c]):>11}"
+              f"{sum(1 for f in val if f['counts'][c]):>9}")
+    print(f"{'empty frames':<{w}}{'':>12}{'':>10}"
+          f"{sum(1 for f in train if f['main'] is None):>11}"
+          f"{sum(1 for f in val if f['main'] is None):>9}")
+    print(f"{'TOTAL frames':<{w}}{'':>12}{'':>10}{len(train):>11}{len(val):>9}")
+    tg = {f['group'] for f in train}
+    vg = {f['group'] for f in val}
+    print(f"videos: train {len(tg)}, val {len(vg)}, shared {len(tg & vg)}")
+    tc = [inst(train, c) for c in range(n)]
+    if min(tc) > 0:
+        print(f"train class ratio (max/min): {max(tc) / min(tc):.2f}")
+
+    small = [s for s in (image_size(f["img"]) for f in train + val) if s and max(s) < imgsz]
+    if small:
+        print(f"{len(small)} images are smaller than {imgsz}px on the long side "
+              f"(smallest {min(small, key=max)}). YOLO letterboxes them up to {imgsz}; "
+              f"no action needed.")
+    print("=" * 60 + "\n")
+
+
+# ----------------------------------------------------------- materialize
+def materialize(train, val, out: Path, names, copy):
+    if out.exists():
+        for sub in ("images", "labels"):
+            shutil.rmtree(out / sub, ignore_errors=True)
+    for split_name, frames in (("train", train), ("val", val)):
+        di = out / "images" / split_name
+        dl = out / "labels" / split_name
+        di.mkdir(parents=True, exist_ok=True)
+        dl.mkdir(parents=True, exist_ok=True)
+        used = set()
+        for f in frames:
+            stem = f["img"].stem
+            k = 1
+            while stem in used:
+                stem = f"{f['img'].stem}_{k}"
+                k += 1
+            used.add(stem)
+            dst_img = di / f"{stem}{f['img'].suffix}"
+            dst_lbl = dl / f"{stem}.txt"
+            if copy:
+                shutil.copy2(f["img"], dst_img)
+            else:
+                os.symlink(f["img"].resolve(), dst_img)
+            if f["lbl"].exists():
+                shutil.copy2(f["lbl"], dst_lbl)
+            else:
+                dst_lbl.write_text("")  # empty frame = negative example
+    yaml_path = out / "data.yaml"
+    lines = [f"path: {out.resolve()}", "train: images/train", "val: images/val", "names:"]
+    lines += [f"  {i}: {n}" for i, n in enumerate(names)]
+    yaml_path.write_text("\n".join(lines) + "\n")
+    return yaml_path
+
+
+# ----------------------------------------------------------------- train
+def train_model(data_yaml, a):
+    from ultralytics import YOLO
+    model = YOLO(a.model)
+    model.train(
+        data=str(data_yaml),
+        epochs=a.epochs,
+        imgsz=a.imgsz,
+        batch=a.batch,
+        device=a.device,
+        workers=a.workers,
+        project=a.project,
+        name=a.name,
+        patience=a.patience,
+        seed=a.seed,
+        cos_lr=True,
+        close_mosaic=10,
+        # --- colour is what separates MNB (orange) from DBF (black): keep it ---
+        hsv_h=0.0,        # no hue shift
+        hsv_s=0.1,        # small saturation change (default 0.7 washes colour out)
+        hsv_v=0.3,        # brightness variation for day/night/lighting
+        # --- geometry ---
+        degrees=0.0,      # camera is fixed
+        translate=0.1,
+        scale=0.3,
+        shear=0.0,
+        perspective=0.0,
+        fliplr=0.5,       # bags can face either way
+        flipud=0.0,
+        mosaic=1.0,
+        mixup=0.0,        # blending bags would mix colours between classes
+        copy_paste=0.0,
+        plots=True,
+    )
+    metrics = model.val(data=str(data_yaml), imgsz=a.imgsz, device=a.device, plots=True)
+    print("\nVal mAP50-95:", metrics.box.map, " mAP50:", metrics.box.map50)
+    print("Confusion matrix and per-class results are in", Path(a.project) / a.name)
+
+
+def main():
+    a = parse_args()
+    src, out = Path(a.src), Path(a.out)
+    regex = re.compile(a.group_regex) if a.group_regex else None
+    names = load_names(src, a.names)
+
+    frames = collect(src, regex)
+    if not frames:
+        sys.exit(f"No images found under {src} (expected .../images/... folders)")
+    bad = {c for f in frames for c in f["counts"] if c >= len(names)}
+    if bad:
+        sys.exit(f"Label ids {sorted(bad)} exceed names {names}")
+
+    groups = Counter(f["group"] for f in frames)
+    print(f"Found {len(frames)} frames from {len(groups)} videos. Classes: {names}")
+    print("Detected videos (check the grouping looks right):")
+    for g, n in groups.most_common():
+        print(f"  {g:<40} {n} frames")
+
+    rng = random.Random(a.seed)
+    train, val, notes = split(frames, len(names), a.val_frac, a.gap,
+                              a.balance_tol, a.max_empty_frac, rng)
+    report(train, val, names, a.imgsz)
+    for n in notes:
+        print("NOTE:", n)
+
+    if a.dry_run:
+        print("\nDry run: nothing written.")
+        return
+    data_yaml = materialize(train, val, out, names, a.copy)
+    print(f"\nWrote split dataset to {out}  ({data_yaml})")
+    train_model(data_yaml, a)
+
+
+if __name__ == "__main__":
+    main()
