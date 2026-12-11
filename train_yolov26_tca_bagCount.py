@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Train YOLO26 for bag counting (classes e.g. mnb / dbf).
+Train YOLO26s for bag counting (classes dbf / mnb) on a balanced dataset.
 
 What it does
-  1. Collects every image + YOLO label under --src (works with a flat
-     images/ + labels/ folder or a Roboflow-style export with train/valid/test).
+  1. Collects every image + YOLO label under --src. Works with CVAT "YOLO 1.1"
+     exports (label .txt next to each image, obj.names), Ultralytics
+     images/ + labels/ folders, and Roboflow exports. Several exports
+     (e.g. one per CVAT task) can sit side by side under --src.
   2. Splits train/val BY VIDEO (frames of one video never land on both sides).
      A class that comes from only one video (e.g. your single night MNB clip)
      is split by time instead: first part -> train, last part -> val, with a gap.
   3. Balances the training set: if one class has more instances than the
      other, the extra frames go to validation (whole videos first, then the
      tail end of videos).
+     Empty (no-bag) frames are capped at --max-empty-frac (15%) of each split;
+     the extra empty frames are left out.
   4. Prints class counts per split and how many images are smaller than imgsz.
   5. Writes data.yaml and trains with colour-preserving augmentation.
 
@@ -36,7 +40,9 @@ def parse_args():
     p.add_argument("--src", required=True, help="annotated dataset root")
     p.add_argument("--out", required=True, help="where the split dataset is written")
     p.add_argument("--names", nargs="+", default=None,
-                   help="class names in id order (default: read from data.yaml in --src)")
+                   help="class order for the trained model (default: dbf mnb, i.e. 0=dbf 1=mnb). "
+                        "Each export's own label order is read from its obj.names/data.yaml "
+                        "and remapped to this.")
     p.add_argument("--val-frac", type=float, default=0.2, help="target val share per class")
     p.add_argument("--balance-tol", type=float, default=0.10,
                    help="allowed train imbalance between classes (0.10 = 10%%)")
@@ -44,8 +50,8 @@ def parse_args():
                    help="frames dropped between train/val when one video is split by time")
     p.add_argument("--group-regex", default=None,
                    help="regex with one capture group giving the video id from the file name")
-    p.add_argument("--max-empty-frac", type=float, default=0.10,
-                   help="max share of empty (no-bag) frames in train")
+    p.add_argument("--max-empty-frac", type=float, default=0.15,
+                   help="max share of empty (no-bag) frames in each split; extras are left out")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
     p.add_argument("--dry-run", action="store_true", help="only split and print counts")
@@ -53,9 +59,10 @@ def parse_args():
     p.add_argument("--model", default="yolo26s.pt", help="yolo26n/s/m/l/x .pt")
     p.add_argument("--epochs", type=int, default=150)
     p.add_argument("--imgsz", type=int, default=640)
-    p.add_argument("--batch", type=int, default=16, help="-1 = auto batch (single GPU)")
+    p.add_argument("--batch", type=int, default=-1,
+                   help="-1 = largest batch that fits the GPU (AutoBatch); else e.g. 8 or 16")
     p.add_argument("--device", default="0", help="'0', '0,1' or 'cpu'")
-    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--workers", type=int, default=4)
     p.add_argument("--project", default="runs/bag_counting")
     p.add_argument("--name", default="yolo26")
     p.add_argument("--patience", type=int, default=30)
@@ -64,6 +71,9 @@ def parse_args():
 
 # ------------------------------------------------------------ collection
 def label_path_for(img: Path) -> Path:
+    sibling = img.with_suffix(".txt")  # CVAT YOLO 1.1: label next to the image
+    if sibling.exists():
+        return sibling
     parts = list(img.parts)
     for i in range(len(parts) - 1, -1, -1):
         if parts[i] == "images":
@@ -99,6 +109,20 @@ def read_label(path: Path):
     return classes
 
 
+def remap_lines(path: Path, local_names, names):
+    """Label text with class ids rewritten from the export's order to `names`."""
+    out = []
+    for line in path.read_text().splitlines():
+        vals = line.split()
+        if len(vals) < 5:
+            continue
+        cid = int(float(vals[0]))
+        if local_names:
+            vals[0] = str(names.index(local_names[cid]))
+        out.append(" ".join(vals))
+    return "\n".join(out) + ("\n" if out else "")
+
+
 def image_size(path: Path):
     try:
         from PIL import Image
@@ -108,38 +132,85 @@ def image_size(path: Path):
         return None
 
 
-def collect(src: Path, regex):
-    frames = []
+def collect(src: Path, regex, names):
+    frames, n_label_files, problems = [], 0, set()
     for img in sorted(src.rglob("*")):
-        if img.suffix.lower() not in IMG_EXTS or "images" not in img.parts:
+        if img.suffix.lower() not in IMG_EXTS:
             continue
         lbl = label_path_for(img)
-        classes = read_label(lbl)
+        n_label_files += lbl.exists()
+        local = export_names(img.parent, src)
+        classes = []
+        for cid in read_label(lbl):
+            if local:
+                if cid >= len(local):
+                    problems.add(f"{lbl}: class id {cid} not in {local}")
+                    continue
+                if local[cid] not in names:
+                    problems.add(f"label '{local[cid]}' (from {lbl.parent}) is not in {names}")
+                    continue
+                classes.append(names.index(local[cid]))
+            else:
+                classes.append(cid)
         gid, idx = video_id_and_index(img.stem, regex)
         cnt = Counter(classes)
         frames.append({
-            "img": img, "lbl": lbl, "group": gid, "idx": idx,
+            "img": img, "lbl": lbl, "group": gid, "idx": idx, "local": local,
             "counts": cnt,
             "main": cnt.most_common(1)[0][0] if cnt else None,  # None = empty frame
         })
+    if problems:
+        for pr in sorted(problems)[:10]:
+            print("ERROR:", pr)
+        sys.exit("Fix the label names above (or pass --names) and run again.")
+    if frames and n_label_files == 0:
+        sys.exit("Found images but no label .txt files: export the annotations from CVAT "
+                 "with 'Save images' ticked, as 'YOLO 1.1' or 'Ultralytics YOLO Detection'.")
     return frames
 
 
-def load_names(src: Path, cli_names):
-    if cli_names:
-        return cli_names
-    for y in list(src.glob("data.yaml")) + list(src.glob("*.yaml")):
-        try:
-            import yaml
-            d = yaml.safe_load(y.read_text())
-            n = d.get("names")
-            if isinstance(n, dict):
-                return [n[k] for k in sorted(n)]
-            if isinstance(n, list):
-                return n
-        except Exception:
-            pass
-    sys.exit("Could not find class names: pass --names mnb dbf (in label id order)")
+DEFAULT_NAMES = ["dbf", "mnb"]
+
+
+def read_names_file(path: Path):
+    """Class names from a CVAT obj.names or an Ultralytics/Roboflow data.yaml."""
+    if path.name == "obj.names":
+        return [l.strip().lower() for l in path.read_text().splitlines() if l.strip()]
+    import yaml
+    d = yaml.safe_load(path.read_text()) or {}
+    n = d.get("names")
+    if isinstance(n, dict):
+        return [str(n[k]).lower() for k in sorted(n)]
+    if isinstance(n, list):
+        return [str(x).lower() for x in n]
+    return None
+
+
+_names_cache = {}
+
+
+def export_names(folder: Path, src: Path):
+    """Walk up from an image's folder to --src and use the first names file found,
+    so each CVAT export is read with its own label order."""
+    key = folder
+    if key in _names_cache:
+        return _names_cache[key]
+    names, d = None, folder
+    while True:
+        for fn in ("obj.names", "data.yaml", "data.yml"):
+            f = d / fn
+            if f.exists():
+                try:
+                    names = read_names_file(f)
+                except Exception as e:
+                    print(f"Could not read {f}: {e}")
+                if names:
+                    break
+        if names or d == src or d == d.parent:
+            break
+        d = d.parent
+    _names_cache[key] = names
+    return names
 
 
 # ----------------------------------------------------------------- split
@@ -194,16 +265,6 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
         if got == 0:
             notes.append(f"class {c}: no video went to val")
 
-    # cap empty frames in train
-    empty = [f for f in train if f["main"] is None]
-    labelled = len(train) - len(empty)
-    cap = int(max_empty * labelled / max(1 - max_empty, 1e-6))
-    if len(empty) > cap:
-        rng.shuffle(empty)
-        extra = set(id(f) for f in empty[cap:])
-        val += [f for f in train if id(f) in extra]
-        train = [f for f in train if id(f) not in extra]
-
     # balance train: move surplus of majority class to val
     moved_frames = 0
     for _ in range(10000):
@@ -229,9 +290,8 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
             train = [f for f in train if id(f) not in ids]
             continue
         # 2) tail frames of majority-class videos
-        tails = [max(g, key=lambda f: f["idx"]) for g in cand.values()
-                 if any(f["main"] == hi for f in g)]
-        tails = [f for f in tails if f["main"] == hi]
+        tails = [max((f for f in g if f["main"] == hi), key=lambda f: f["idx"])
+                 for g in cand.values() if any(f["main"] == hi for f in g)]
         if not tails:
             break
         f = rng.choice(tails)
@@ -242,6 +302,23 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
     if moved_frames:
         notes.append(f"{moved_frames} single frames (video tails) moved train->val to balance; "
                      f"those videos appear in both splits.")
+
+    # cap empty frames in each split; extras are left out
+    def cap_empty(frames):
+        empty = [f for f in frames if f["main"] is None]
+        labelled = len(frames) - len(empty)
+        cap = int(max_empty * labelled / max(1 - max_empty, 1e-6))
+        if len(empty) <= cap:
+            return frames, 0
+        rng.shuffle(empty)
+        drop = set(id(f) for f in empty[cap:])
+        return [f for f in frames if id(f) not in drop], len(drop)
+
+    train, d1 = cap_empty(train)
+    val, d2 = cap_empty(val)
+    if d1 + d2:
+        notes.append(f"{d1 + d2} extra empty frames left out (train {d1}, val {d2}) "
+                     f"to keep empties at {max_empty:.0%} of each split.")
     return train, val, notes
 
 
@@ -299,7 +376,7 @@ def materialize(train, val, out: Path, names, copy):
             else:
                 os.symlink(f["img"].resolve(), dst_img)
             if f["lbl"].exists():
-                shutil.copy2(f["lbl"], dst_lbl)
+                dst_lbl.write_text(remap_lines(f["lbl"], f["local"], names))
             else:
                 dst_lbl.write_text("")  # empty frame = negative example
     yaml_path = out / "data.yaml"
@@ -343,18 +420,19 @@ def train_model(data_yaml, a):
         copy_paste=0.0,
         plots=True,
     )
-    metrics = model.val(data=str(data_yaml), imgsz=a.imgsz, device=a.device, plots=True)
+    metrics = model.val(data=str(data_yaml), imgsz=a.imgsz, device=a.device, plots=True,
+                        project=a.project, name=a.name + "_val")
     print("\nVal mAP50-95:", metrics.box.map, " mAP50:", metrics.box.map50)
-    print("Confusion matrix and per-class results are in", Path(a.project) / a.name)
+    print("Best weights:", Path(model.trainer.best) if getattr(model, "trainer", None) else "see run folder")
+    print("Confusion matrix and per-class results are in", metrics.save_dir)
 
 
 def main():
     a = parse_args()
     src, out = Path(a.src), Path(a.out)
     regex = re.compile(a.group_regex) if a.group_regex else None
-    names = load_names(src, a.names)
-
-    frames = collect(src, regex)
+    names = [n.lower() for n in a.names] if a.names else DEFAULT_NAMES
+    frames = collect(src, regex, names)
     if not frames:
         sys.exit(f"No images found under {src} (expected .../images/... folders)")
     bad = {c for f in frames for c in f["counts"] if c >= len(names)}
