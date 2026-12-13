@@ -43,7 +43,7 @@ def parse_args():
                    help="class order for the trained model (default: dbf mnb, i.e. 0=dbf 1=mnb). "
                         "Each export's own label order is read from its obj.names/data.yaml "
                         "and remapped to this.")
-    p.add_argument("--val-frac", type=float, default=0.2, help="target val share per class")
+    p.add_argument("--val-frac", type=float, default=0.2, help="val share (0.2 = 80/20 split)")
     p.add_argument("--balance-tol", type=float, default=0.10,
                    help="allowed train imbalance between classes (0.10 = 10%%)")
     p.add_argument("--gap", type=int, default=10,
@@ -52,6 +52,11 @@ def parse_args():
                    help="regex with one capture group giving the video id from the file name")
     p.add_argument("--max-empty-frac", type=float, default=0.15,
                    help="max share of empty (no-bag) frames in each split; extras are left out")
+    p.add_argument("--split", choices=["random", "video"], default="random",
+                   help="random = 80/20 random frame split (default); "
+                        "video = whole clips go to train or val")
+    p.add_argument("--night-hours", default="18-6",
+                   help="clips starting in this hour range count as night (default 18-6)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
     p.add_argument("--dry-run", action="store_true", help="only split and print counts")
@@ -97,6 +102,19 @@ def video_id_and_index(stem: str, regex):
     m = re.search(r"(\d+)$", stem)
     idx = int(m.group(1)) if m else 0
     return gid, idx
+
+
+NIGHT = (18, 6)  # clips starting at 18:00-05:59 count as night; set with --night-hours
+
+
+def condition_of(gid: str) -> str:
+    """'day' / 'night' from the HHMM at the end of the clip id, e.g. dbf_1128_2045."""
+    m = re.search(r"(\d{2})(\d{2})$", gid)
+    if not m or int(m.group(1)) > 23:
+        return "day"
+    h = int(m.group(1))
+    start, end = NIGHT
+    return "night" if (h >= start or h < end) else "day"
 
 
 def read_label(path: Path):
@@ -156,6 +174,7 @@ def collect(src: Path, regex, names):
         cnt = Counter(classes)
         frames.append({
             "img": img, "lbl": lbl, "group": gid, "idx": idx, "local": local,
+            "cond": condition_of(gid),
             "counts": cnt,
             "main": cnt.most_common(1)[0][0] if cnt else None,  # None = empty frame
         })
@@ -234,11 +253,11 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
 
     groups_of = defaultdict(list)
     for gid, g in by_group.items():
-        groups_of[group_main(g)].append(gid)
+        groups_of[(group_main(g), g[0]["cond"])].append(gid)
 
     train, val, notes = [], [], []
 
-    for c, gids in groups_of.items():
+    for (c, cond), gids in sorted(groups_of.items(), key=lambda kv: str(kv[0])):
         rng.shuffle(gids)
         total = sum(inst(by_group[g], c) for g in gids) if c is not None else \
             sum(len(by_group[g]) for g in gids)
@@ -249,7 +268,7 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
             cut = int(len(g) * (1 - val_frac))
             train += g[:max(cut - gap, 0)]
             val += g[cut:]
-            notes.append(f"class {c}: only 1 video ('{gids[0]}') -> split by time, "
+            notes.append(f"class {c} ({cond}): only 1 video ('{gids[0]}') -> split by time, "
                          f"{min(gap, cut)} frames dropped at the cut. Val score will be optimistic.")
             continue
 
@@ -263,41 +282,43 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
             else:
                 train += g
         if got == 0:
-            notes.append(f"class {c}: no video went to val")
+            notes.append(f"class {c} ({cond}): no video went to val")
 
-    # balance train: move surplus of majority class to val
+    # balance train within day and within night: move surplus of the majority class to val
     moved_frames = 0
-    for _ in range(10000):
-        counts = [inst(train, c) for c in range(n_cls)]
-        present = [x for x in counts if x > 0]
-        if len(present) < 2:
-            break
-        hi = max(range(n_cls), key=lambda c: counts[c])
-        lo_n = min(present)
-        if counts[hi] <= lo_n * (1 + tol):
-            break
-        surplus = counts[hi] - lo_n
-        # 1) whole videos dominated by the majority class, smallest first
-        cand = defaultdict(list)
-        for f in train:
-            cand[f["group"]].append(f)
-        whole = [g for g in cand.values()
-                 if all(f["main"] in (hi, None) for f in g) and inst(g, hi) <= surplus]
-        if whole:
-            g = min(whole, key=lambda g: inst(g, hi))
-            ids = set(id(f) for f in g)
-            val += g
-            train = [f for f in train if id(f) not in ids]
-            continue
-        # 2) tail frames of majority-class videos
-        tails = [max((f for f in g if f["main"] == hi), key=lambda f: f["idx"])
-                 for g in cand.values() if any(f["main"] == hi for f in g)]
-        if not tails:
-            break
-        f = rng.choice(tails)
-        train.remove(f)
-        val.append(f)
-        moved_frames += 1
+    for cond in ("day", "night"):
+        for _ in range(10000):
+            sub = [f for f in train if f["cond"] == cond]
+            counts = [inst(sub, c) for c in range(n_cls)]
+            present = [x for x in counts if x > 0]
+            if len(present) < 2:
+                break
+            hi = max(range(n_cls), key=lambda c: counts[c])
+            lo_n = min(present)
+            if counts[hi] <= lo_n * (1 + tol):
+                break
+            surplus = counts[hi] - lo_n
+            cand = defaultdict(list)
+            for f in sub:
+                cand[f["group"]].append(f)
+            # 1) whole videos dominated by the majority class, smallest first
+            whole = [g for g in cand.values()
+                     if all(f["main"] in (hi, None) for f in g) and inst(g, hi) <= surplus]
+            if whole:
+                g = min(whole, key=lambda g: inst(g, hi))
+                ids = set(id(f) for f in g)
+                val += g
+                train = [f for f in train if id(f) not in ids]
+                continue
+            # 2) tail frames of majority-class videos
+            tails = [max((f for f in g if f["main"] == hi), key=lambda f: f["idx"])
+                     for g in cand.values() if any(f["main"] == hi for f in g)]
+            if not tails:
+                break
+            f = rng.choice(tails)
+            train.remove(f)
+            val.append(f)
+            moved_frames += 1
 
     if moved_frames:
         notes.append(f"{moved_frames} single frames (video tails) moved train->val to balance; "
@@ -322,8 +343,59 @@ def split(frames, n_cls, val_frac, gap, tol, max_empty, rng):
     return train, val, notes
 
 
+def split_random(frames, n_cls, val_frac, tol, max_empty, rng):
+    """Random frame-level split, stratified by class, then balance train and cap empties."""
+    by_main = defaultdict(list)
+    for f in frames:
+        by_main[f["main"]].append(f)
+    train, val, notes = [], [], []
+    for c, fs in by_main.items():
+        rng.shuffle(fs)
+        k = round(len(fs) * val_frac)
+        val += fs[:k]
+        train += fs[k:]
+
+    # balance train: move random frames of the majority class to val
+    moved = 0
+    while True:
+        counts = [inst(train, c) for c in range(n_cls)]
+        present = [x for x in counts if x > 0]
+        if len(present) < 2:
+            break
+        hi = max(range(n_cls), key=lambda c: counts[c])
+        if counts[hi] <= min(present) * (1 + tol):
+            break
+        cand = [f for f in train if f["main"] == hi]
+        if not cand:
+            break
+        f = rng.choice(cand)
+        train.remove(f)
+        val.append(f)
+        moved += 1
+    if moved:
+        notes.append(f"{moved} frames of the larger class moved train->val to balance the classes.")
+
+    def cap_empty(fs):
+        empty = [f for f in fs if f["main"] is None]
+        cap = int(max_empty * (len(fs) - len(empty)) / max(1 - max_empty, 1e-6))
+        if len(empty) <= cap:
+            return fs, 0
+        rng.shuffle(empty)
+        drop = set(id(f) for f in empty[cap:])
+        return [f for f in fs if id(f) not in drop], len(drop)
+
+    train, d1 = cap_empty(train)
+    val, d2 = cap_empty(val)
+    if d1 + d2:
+        notes.append(f"{d1 + d2} extra empty frames left out (train {d1}, val {d2}) "
+                     f"to keep empties at {max_empty:.0%} of each split.")
+    notes.append("Random frame split: neighbouring frames of the same clip are in both train "
+                 "and val, so val scores will be optimistic. Judge the model on the test videos.")
+    return train, val, notes
+
+
 # --------------------------------------------------------------- report
-def report(train, val, names, imgsz):
+def report(train, val, names, imgsz, show_cond=False):
     n = len(names)
     w = max(len(x) for x in names + ["empty frames"]) + 2
     print("\n" + "=" * 60)
@@ -336,9 +408,18 @@ def report(train, val, names, imgsz):
           f"{sum(1 for f in train if f['main'] is None):>11}"
           f"{sum(1 for f in val if f['main'] is None):>9}")
     print(f"{'TOTAL frames':<{w}}{'':>12}{'':>10}{len(train):>11}{len(val):>9}")
-    tg = {f['group'] for f in train}
-    vg = {f['group'] for f in val}
-    print(f"videos: train {len(tg)}, val {len(vg)}, shared {len(tg & vg)}")
+    if show_cond:
+        tg = {f['group'] for f in train}
+        vg = {f['group'] for f in val}
+        print(f"videos: train {len(tg)}, val {len(vg)}, shared {len(tg & vg)}")
+    for cond in (("day", "night") if show_cond else ()):
+        tr = [f for f in train if f["cond"] == cond]
+        va = [f for f in val if f["cond"] == cond]
+        if tr or va:
+            parts = "  ".join(f"{names[c]} {inst(tr, c)}/{inst(va, c)}" for c in range(n))
+            print(f"{cond:<6} (train/val instances): {parts}   "
+                  f"empty {sum(1 for f in tr if f['main'] is None)}/"
+                  f"{sum(1 for f in va if f['main'] is None)}")
     tc = [inst(train, c) for c in range(n)]
     if min(tc) > 0:
         print(f"train class ratio (max/min): {max(tc) / min(tc):.2f}")
@@ -431,6 +512,8 @@ def main():
     a = parse_args()
     src, out = Path(a.src), Path(a.out)
     regex = re.compile(a.group_regex) if a.group_regex else None
+    global NIGHT
+    NIGHT = tuple(int(x) for x in a.night_hours.split("-"))
     names = [n.lower() for n in a.names] if a.names else DEFAULT_NAMES
     frames = collect(src, regex, names)
     if not frames:
@@ -439,16 +522,21 @@ def main():
     if bad:
         sys.exit(f"Label ids {sorted(bad)} exceed names {names}")
 
-    groups = Counter(f["group"] for f in frames)
-    print(f"Found {len(frames)} frames from {len(groups)} videos. Classes: {names}")
-    print("Detected videos (check the grouping looks right):")
-    for g, n in groups.most_common():
-        print(f"  {g:<40} {n} frames")
-
     rng = random.Random(a.seed)
-    train, val, notes = split(frames, len(names), a.val_frac, a.gap,
-                              a.balance_tol, a.max_empty_frac, rng)
-    report(train, val, names, a.imgsz)
+    if a.split == "random":
+        print(f"Found {len(frames)} frames. Classes: {names}. Split: random "
+              f"{1 - a.val_frac:.0%}/{a.val_frac:.0%}")
+        train, val, notes = split_random(frames, len(names), a.val_frac,
+                                         a.balance_tol, a.max_empty_frac, rng)
+    else:
+        groups = Counter(f["group"] for f in frames)
+        print(f"Found {len(frames)} frames from {len(groups)} videos. Classes: {names}")
+        print("Detected videos (check the grouping looks right):")
+        for g, n in groups.most_common():
+            print(f"  {g:<40} {n} frames")
+        train, val, notes = split(frames, len(names), a.val_frac, a.gap,
+                                  a.balance_tol, a.max_empty_frac, rng)
+    report(train, val, names, a.imgsz, show_cond=a.split == "video")
     for n in notes:
         print("NOTE:", n)
 
