@@ -1,10 +1,16 @@
-In cctv-pipeline/app_pipeline/utils/frame_detections_utils.py, the bag_counting branch (around lines 2126-2265) double-counts bags: when the model outputs a dbf and an mnb box on the same bag, _match_moving_tracks only matches a detection to a track of its own class, so the second box starts a new track and both get counted on ROI exit.
+Current behaviour: tcа-bag.pt via nvinfer, detections filtered at confidence 0.5, tracks matched to the nearest unmatched track of the SAME CLASS by centre distance (max_match_distance 80 px, no velocity prediction), a track is counted when its centre is inside the ROI polygon and counted=False, class_counts[class] uses the detection's class, tracks dropped after max_missing_frames=10.
 
-Please change it so that:
-1. Before tracking, detections in the same frame that overlap with IoU > a configurable threshold (default 0.5) are merged regardless of class: keep the highest-score box, and keep every class's score as a vote dict on the merged detection.
-2. _match_moving_tracks matches by predicted position and max_match_distance only; remove the same-class requirement.
-3. Each track accumulates votes (sum of scores per class) every frame it's matched. When it's counted (existing exit-side logic unchanged), add 1 to class_counts[argmax(votes)].
-4. Keep everything else unchanged: ROI exit-side crossing, min_hits, the counted flag, max_missing_frames, drawing. Make the merge threshold a config value next to the existing thresholds.
-5. Draw one box per track, labelled with its voted class and vote share.
-6. Add a unit test that simulates bags moving through the ROI exit, with some frames containing a duplicate box of the other class and some missed detections, and asserts each bag is counted once with the correct class.
-Also point out any risk, e.g. two touching bags being merged, and which threshold to tune.
+Problems:
+1. When the model outputs a dbf and an mnb box on the same bag, the same-class matching creates two tracks and both are counted.
+2. Any track that breaks (occlusion, missed detections, a jump over 80 px) restarts inside the ROI and is counted again, because counting only checks "inside", not "entered".
+3. The class comes from a single frame (the first frame inside, when the bag is often partly visible), and there is no min_hits, so one flickering detection can be counted.
+
+Required changes:
+1. Before tracking, merge detections in the same frame that overlap with IoU > a configurable threshold (default 0.5), regardless of class: keep the highest-score box, keep each class's score as a vote dict.
+2. Match tracks by centre distance only; remove the same-class condition. Add simple velocity prediction (compare with where the track should be now, from its last movement), and make max_match_distance and max_missing_frames configurable; suggest values that survive short worker occlusions.
+3. Each track accumulates class votes (sum of scores per class) every frame it is matched.
+4. Count a track once, only when its centre moves from OUTSIDE the ROI on the previous frame to INSIDE on the current frame (a real entry crossing), and only if the track has been seen at least min_hits (default 3) times. A track that is born inside the ROI is never counted.
+5. Decide the class by vote: add the count to class_counts[argmax(votes)]. If possible, re-check the class when the track ends and correct class_counts if the vote changed (log when this happens).
+6. Draw one box per track with its ID, voted class and vote share.
+7. Add a unit test that simulates bags moving into the ROI with: duplicate boxes of the other class, missed detections, a short occlusion, and one false detection that appears for a single frame inside the ROI. Assert each real bag is counted exactly once with the correct class, and the false one is not counted.
+Explain the changes and any risk (e.g. two touching bags being merged) and which threshold to tune.
