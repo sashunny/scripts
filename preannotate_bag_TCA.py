@@ -10,6 +10,7 @@ Steps
      both mnb and dbf gets ONE "bag" box.
   4. Keep empty frames at most --max-empty-frac of the dataset (extras are not saved).
   5. Save images + YOLO labels, plus CVAT-ready zips.
+  6. Save a cropped image of every bag box, sorted by class, for a classifier later.
 
 Output (--out)
   images/train/<video>_<frame>.jpg
@@ -18,6 +19,9 @@ Output (--out)
   cvat_ultralytics.zip                    CVAT: Upload annotations -> "Ultralytics YOLO Detection 1.0"
   cvat_yolo11.zip                         CVAT: Upload annotations -> "YOLO 1.1"
   review_list.txt                         frames with low-confidence boxes, check these first
+  crops/<class>/<frame>_<n>.jpg           one image per bag (class: see --crop-class)
+  crops/crops.csv                         crop file, video, frame, box, model class, confidence,
+                                          class used, whether it touches the frame edge
 
 Usage
   python preannotate_bag.py --model tca-bag.pt --videos videos/ --out bag_data
@@ -54,6 +58,13 @@ def parse_args():
     p.add_argument("--roi", default=None,
                    help="belt polygon in pixels 'x,y x,y ...'; boxes centred outside it are dropped")
     p.add_argument("--jpg-quality", type=int, default=95)
+    p.add_argument("--no-crops", action="store_true", help="don't save bag crops")
+    p.add_argument("--crop-class", choices=["auto", "name", "model", "none"], default="auto",
+                   help="folder for each crop: 'name' = mnb/dbf from the video file name, "
+                        "'model' = the current model's class, 'none' = all in crops/unsorted, "
+                        "'auto' = name if the video name contains mnb or dbf, else model")
+    p.add_argument("--crop-pad", type=float, default=0.10, help="extra margin around each crop")
+    p.add_argument("--crop-min", type=int, default=32, help="skip crops smaller than this (px)")
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
 
@@ -153,15 +164,15 @@ def main():
                                     device=a.device, verbose=False)
             for (fi, frame), r in zip(batch, results):
                 h, w = frame.shape[:2]
-                raw = [(*b.xyxy[0].tolist(), float(b.conf[0])) for b in r.boxes]
+                raw = [(*b.xyxy[0].tolist(), float(b.conf[0]), int(b.cls[0])) for b in r.boxes]
                 boxes = merge(raw, a.merge_iou)
                 stats["merged"] += len(raw) - len(boxes)
                 if roi:
                     boxes = [b for b in boxes if inside(roi, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2)]
                 lines = [f"0 {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} "
-                         f"{(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}" for x1, y1, x2, y2, _ in boxes]
+                         f"{(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}" for x1, y1, x2, y2, _, _ in boxes]
                 min_conf = min((b[4] for b in boxes), default=None)
-                records.append((vp, fi, f"{stem}_{fi:06d}", lines, min_conf))
+                records.append((vp, fi, f"{stem}_{fi:06d}", lines, min_conf, boxes))
                 stats["boxes"] += len(lines)
                 stats["empty"] += not lines
             free_gpu()
@@ -197,6 +208,45 @@ def main():
     drop = {id(r) for r in empty[cap_n:]}
     keep = [r for r in records if id(r) not in drop]
 
+    # ---- crop setup
+    model_names = {int(k): str(v).lower() for k, v in model.names.items()}
+    crop_root = out / "crops"
+    shutil.rmtree(crop_root, ignore_errors=True)
+    crop_rows, crop_counts, small = [], {}, 0
+
+    def crop_class(vp, cls):
+        if a.crop_class == "none":
+            return "unsorted", "none"
+        low = vp.stem.lower()
+        from_name = [n for n in ("mnb", "dbf") if n in low]
+        if a.crop_class in ("name", "auto") and len(from_name) == 1:
+            return from_name[0], "video name"
+        if a.crop_class == "name":
+            return "unsorted", "name not found"
+        return model_names.get(cls, str(cls)), "model"
+
+    def save_crops(vp, fi, name, frame, boxes):
+        nonlocal_small = 0
+        h, w = frame.shape[:2]
+        for k, (x1, y1, x2, y2, conf, cls) in enumerate(boxes):
+            bw, bh = x2 - x1, y2 - y1
+            if min(bw, bh) < a.crop_min:
+                nonlocal_small += 1
+                continue
+            px, py = bw * a.crop_pad, bh * a.crop_pad
+            cx1, cy1 = max(0, int(x1 - px)), max(0, int(y1 - py))
+            cx2, cy2 = min(w, int(x2 + px)), min(h, int(y2 + py))
+            label, source = crop_class(vp, cls)
+            d = crop_root / label
+            d.mkdir(parents=True, exist_ok=True)
+            fn = f"{name}_{k}.jpg"
+            cv2.imwrite(str(d / fn), frame[cy1:cy2, cx1:cx2], [cv2.IMWRITE_JPEG_QUALITY, a.jpg_quality])
+            edge = x1 <= 2 or y1 <= 2 or x2 >= w - 2 or y2 >= h - 2
+            crop_rows.append([f"{label}/{fn}", vp.name, fi, int(x1), int(y1), int(x2), int(y2),
+                              model_names.get(cls, cls), f"{conf:.3f}", label, source, int(edge)])
+            crop_counts[label] = crop_counts.get(label, 0) + 1
+        return nonlocal_small
+
     # ---- pass 2: save the kept frames (re-read only those)
     want = {}
     for r in keep:
@@ -215,6 +265,8 @@ def main():
                     cv2.imwrite(str(img_dir / f"{r[2]}.jpg"), frame,
                                 [cv2.IMWRITE_JPEG_QUALITY, a.jpg_quality])
                     (lbl_dir / f"{r[2]}.txt").write_text("\n".join(r[3]) + ("\n" if r[3] else ""))
+                    if not a.no_crops and r[5]:
+                        small += save_crops(vp, idx, r[2], frame, r[5])
             idx += 1
         cap.release()
 
@@ -239,6 +291,14 @@ def main():
         "# frames with a low-confidence box, lowest first: check these first in CVAT\n"
         + "".join(f"{c:.2f}  {n}.jpg\n" for c, n in review))
 
+    if not a.no_crops and crop_rows:
+        import csv
+        with open(crop_root / "crops.csv", "w", newline="") as f:
+            wr = csv.writer(f)
+            wr.writerow(["crop", "video", "frame", "x1", "y1", "x2", "y2", "model_class",
+                         "confidence", "class_folder", "class_source", "touches_edge"])
+            wr.writerows(crop_rows)
+
     kept_empty = sum(1 for r in keep if not r[3])
     print("\n" + "=" * 56)
     print(f"frames processed : {stats['frames']}")
@@ -247,6 +307,10 @@ def main():
     print(f"bag boxes saved  : {sum(len(r[3]) for r in keep)}")
     print(f"double boxes merged into one bag: {stats['merged']}")
     print(f"frames to review first: {len(review)}  (review_list.txt)")
+    if not a.no_crops:
+        parts = ", ".join(f"{k} {v}" for k, v in sorted(crop_counts.items())) or "none"
+        print(f"bag crops saved  : {sum(crop_counts.values())}  ({parts}); "
+              f"{small} skipped as smaller than {a.crop_min}px")
     print(f"output: {out.resolve()}")
     print("=" * 56)
 
